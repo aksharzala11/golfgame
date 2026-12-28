@@ -296,14 +296,24 @@ const Engine = (() => {
     for (const p of s.players) p.grid = [];
     for (let k = 0; k < s.handSize; k++) for (const p of act) p.grid.push(s.deck.pop());
     s.top = s.deck.pop();
-    s.drawn = null; s.phase = 'draw';
+    s.drawn = null; s.phase = 'peek'; s.ready = {};
     s.knockedBy = null; s.finalTurns = 0; s.roundEnding = false;
     s.powers = []; s.gives = []; s.reveal = null; s.roundScores = null;
     // rotate the starting player each hole among active players
     const actIdx = s.players.map((p, i) => i).filter(i => !s.players[i].left);
     s.turn = actIdx[(s.round - 1) % actIdx.length];
     s.status = 'playing';
-    log(s, `Hole ${s.round} of ${s.holes}. First up: ${P(s.players[s.turn].id)}.`);
+    log(s, `Hole ${s.round} of ${s.holes}. Look at your bottom row, then tap Ready.`);
+  }
+  // Everyone looks at their bottom row first. Play starts once all active players are ready.
+  function checkPeekDone(s) {
+    if (s.status !== 'playing' || s.phase !== 'peek') return;
+    s.ready = s.ready || {};
+    if (active(s).every(p => s.ready[p.id])) {
+      s.phase = 'draw';
+      if (s.players[s.turn].left) s.turn = nextActiveIndex(s, s.turn);
+      log(s, `Everyone is ready. First up: ${P(s.players[s.turn].id)}.`);
+    }
   }
   function validSlot(s, pid, slot) {
     const i = idx(s, pid);
@@ -340,9 +350,11 @@ const Engine = (() => {
           s.powers = s.powers.filter(x => x.by !== by);
           s.gives = s.gives.filter(x => x.from !== by && x.to !== by);
           if (s.hostId === by) { const a2 = active(s)[0]; if (a2) s.hostId = a2.id; }
+          if (s.status === 'playing' && s.phase === 'peek' && isTurn) s.turn = nextActiveIndex(s, s.turn);
+          checkPeekDone(s);
           if (active(s).length < 2 && s.status === 'playing') {
             s.roundEnding = true; s.powers = []; s.gives = [];
-          } else if (isTurn && s.status === 'playing') {
+          } else if (isTurn && s.status === 'playing' && s.phase !== 'peek') {
             if (s.drawn) { discard(s, s.drawn, by); s.powers = s.powers.filter(x => x.by !== by); }
             endTurn(s);
           }
@@ -364,7 +376,16 @@ const Engine = (() => {
         startRound(s);
         return null;
       }
+      case 'ready': {
+        if (s.status !== 'playing' || s.phase !== 'peek') return null;
+        if (me < 0 || s.players[me].left) return 'You are not in this game';
+        s.ready = s.ready || {};
+        s.ready[by] = true;
+        checkPeekDone(s);
+        return null;
+      }
       case 'draw': {
+        if (s.status === 'playing' && s.phase === 'peek') return 'Wait until everyone is ready';
         if (s.status !== 'playing' || !isTurn || s.phase !== 'draw' || s.roundEnding) return 'Not your turn';
         if (blocked(s)) return 'Waiting for a power or a give';
         s.drawn = drawCard(s);
@@ -451,6 +472,7 @@ const Engine = (() => {
       }
       case 'stack': {
         if (s.status !== 'playing' || !s.top) return 'Nothing to stack on';
+        if (s.phase === 'peek') return 'Wait until everyone is ready';
         if (me < 0 || s.players[me].left) return 'You are not in this game';
         if (a.topId !== s.top.id) return 'Too late, the pile changed';
         const v = validSlot(s, a.pid, a.slot);
@@ -486,6 +508,12 @@ const Engine = (() => {
       case 'skip_turn': { // host only: absent player
         if (s.status !== 'playing' || a.logN !== s.logN) return 'Not allowed';
         const tgt = a.pid;
+        if (s.phase === 'peek') {
+          s.ready = s.ready || {}; s.ready[tgt] = true;
+          log(s, `${P(tgt)} is away, so we're starting without waiting for them.`);
+          checkPeekDone(s);
+          return null;
+        }
         if (s.powers.length && s.powers[0].by === tgt) { s.powers.shift(); log(s, `${P(tgt)} is away, so their power was skipped.`); }
         else if (s.gives.length && s.gives[0].from === tgt) {
           const g = s.gives[0];
@@ -539,8 +567,14 @@ if (typeof module !== 'undefined') module.exports = Engine;
   // The player who creates a game is the host: their phone holds the real game
   // state, applies every move, and sends each player a view with hidden cards masked.
   const PREFIX = 'golfcards-v1-';
-  let myId = store.get('golf-pid');
-  if (!myId) { myId = 'p' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4); store.set('golf-pid', myId); }
+  // Each browser tab is its own player, so two tabs on one computer don't act as the same person.
+  const tabStore = {
+    get(k) { try { return sessionStorage.getItem(k); } catch (e) { return null; } },
+    set(k, v) { try { sessionStorage.setItem(k, v); } catch (e) {} },
+    del(k) { try { sessionStorage.removeItem(k); } catch (e) {} },
+  };
+  let myId = tabStore.get('golf-pid');
+  if (!myId) { myId = 'p' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4); tabStore.set('golf-pid', myId); }
 
   let peer = null, role = null;          // role: 'host' | 'guest'
   let full = null;                       // host only: the real game state
@@ -561,19 +595,19 @@ if (typeof module !== 'undefined') module.exports = Engine;
   });
 
   function saveSession() {
-    if (code && role) store.set('golf-session', JSON.stringify({ code, role }));
-    if (role === 'host' && full) store.set('golf-host-' + code, JSON.stringify(full));
+    if (code && role) tabStore.set('golf-session', JSON.stringify({ code, role }));
+    if (role === 'host' && full) tabStore.set('golf-host-' + code, JSON.stringify(full));
   }
   function clearSession() {
-    if (code) store.del('golf-host-' + code);
-    store.del('golf-session');
+    if (code) tabStore.del('golf-host-' + code);
+    tabStore.del('golf-session');
   }
 
   function redact(s, pid, online) {
     const v = JSON.parse(JSON.stringify(s));
     const reveal = s.status === 'roundEnd' || s.status === 'ended';
     const cols = s.handSize === 6 ? 3 : 2;
-    const memWin = s.status === 'playing' && Date.now() - (s.dealtAt || 0) < 7000;
+    const memWin = s.status === 'playing' && s.phase === 'peek' && !(s.ready && s.ready[pid]);
     v.players.forEach(p => {
       p.grid = p.grid.map((c, i) => {
         if (!c) return null;
@@ -601,14 +635,13 @@ if (typeof module !== 'undefined') module.exports = Engine;
     applyView(redact(full, myId, online));
   }
   function hostApply(a, conn) {
-    const before = full.roundId;
+    if (!conn && !(peer && peer.open)) { toast('Reconnecting… try again in a moment', true); return; }
     const err = Engine.apply(full, a);
     if (err) {
       if (conn) { try { conn.send({ t: 'err', msg: err }); } catch (e) {} } else toast(err, true);
       return;
     }
     full.rev = (full.rev || 0) + 1;
-    if (full.roundId !== before) { full.dealtAt = Date.now(); setTimeout(publish, 7200); }
     publish();
   }
   function wireHost() {
@@ -681,7 +714,7 @@ if (typeof module !== 'undefined') module.exports = Engine;
   }
   function resumeHost(c) {
     let saved = null;
-    try { saved = JSON.parse(store.get('golf-host-' + c)); } catch (e) {}
+    try { saved = JSON.parse(tabStore.get('golf-host-' + c)); } catch (e) {}
     if (!saved) { clearSession(); return render(); }
     full = saved; code = c; role = 'host'; view = 'game';
     applyView(redact(full, myId, [myId]));
@@ -768,7 +801,7 @@ if (typeof module !== 'undefined') module.exports = Engine;
   const absentSince = {};
   let mode = null, jPick = null, busy = false;
   let lastRevealN = 0, lastLogN = 0, memorized = {};
-  let peekShow = null, memorizeUntil = 0;
+  let peekShow = null;
 
   function boot() {
     if (typeof Peer === 'undefined') {
@@ -783,7 +816,7 @@ if (typeof module !== 'undefined') module.exports = Engine;
       return renderMsg('Could not load. Check your internet connection and refresh.');
     }
     let sess = null;
-    try { sess = JSON.parse(store.get('golf-session')); } catch (e) {}
+    try { sess = JSON.parse(tabStore.get('golf-session')); } catch (e) {}
     const hashCode = (location.hash || '').replace('#', '').toUpperCase();
     if (sess && sess.code && (!hashCode || hashCode === sess.code)) {
       if (sess.role === 'host') resumeHost(sess.code);
@@ -843,17 +876,6 @@ if (typeof module !== 'undefined') module.exports = Engine;
       }
       lastRevealN = s.reveal.n;
     }
-    if (me && s.status === 'playing' && !memorized[s.roundId] && me.grid.some(c => c && c.r)) {
-      memorized[s.roundId] = true;
-      const key = 'golf-mem-' + s.code + '-' + s.roundId;
-      if (!store.get(key)) {
-        store.set(key, '1');
-        const cols = s.handSize === 6 ? 3 : 2;
-        memCards = {};
-        me.grid.forEach((c, i) => { if (c && c.r && i >= s.handSize - cols && i < s.handSize) memCards[i] = c; });
-        memorizeUntil = Date.now() + 6000; setTimeout(render, 6100);
-      }
-    }
     if (s.logN > lastLogN) {
       if (lastLogN) {
         const fresh = s.log.filter(l => l.n > lastLogN && !l.m.startsWith(`{p:${myId}}`));
@@ -865,21 +887,21 @@ if (typeof module !== 'undefined') module.exports = Engine;
     if (mode === 'stack' && s.status !== 'playing') mode = null;
     render();
   }
-  let memCards = {};
 
   // Host skips a player who has been gone too long.
   function tick() {
     if (view !== 'game' || !state) return;
     if (role === 'host' && full && full.status === 'playing') {
       const s = full;
-      const target = s.powers.length ? s.powers[0].by : s.gives.length ? s.gives[0].from : (s.roundEnding ? null : s.players[s.turn] && s.players[s.turn].id);
+      const notReady = s.phase === 'peek' ? s.players.find(p => !p.left && !(s.ready && s.ready[p.id]) && !onlineIds().includes(p.id)) : null;
+      const target = s.phase === 'peek' ? (notReady && notReady.id) : s.powers.length ? s.powers[0].by : s.gives.length ? s.gives[0].from : (s.roundEnding ? null : s.players[s.turn] && s.players[s.turn].id);
       const online = new Set(onlineIds());
       if (target && !online.has(target)) {
         absentSince[target] = absentSince[target] || Date.now();
         if (Date.now() - absentSince[target] > 40000) { absentSince[target] = Date.now(); hostApply({ type: 'skip_turn', by: myId, pid: target, logN: s.logN }, null); }
       } else if (target) delete absentSince[target];
     }
-    if (peekShow || memorizeUntil) render();
+    if (peekShow) render();
   }
 
   // ---------------- names ----------------
@@ -948,10 +970,10 @@ if (typeof module !== 'undefined') module.exports = Engine;
       <div class="panel">
         <details><summary>How to play</summary>
           <ul>
-            <li>Lowest total wins. At the start of each hole you see your bottom row for a few seconds, so memorize it.</li>
+            <li>Lowest total wins. At the start of each hole you see your bottom row. Memorize it, then tap <i>I'm ready</i>. Play starts when everyone is ready.</li>
             <li>On your turn, draw from the deck. Swap it with one of your face-down cards, or discard it.</li>
             <li><b>Power cards</b> work whenever they're discarded: <b>Queen</b> lets you look at any card. <b>Jack</b> swaps two cards between two players. <b>10</b> gives any player an extra card.</li>
-            <li><b>Stacking:</b> anyone can tap <i>Stack</i> and put a matching card on the discard pile at any time. Stack someone else's card and you give them one of yours. A wrong stack gets you a penalty card.</li>
+            <li><b>Stacking:</b> anyone can tap <i>Stack a match</i> and put a matching card on the discard pile at any time. Stack someone else's card and you give them one of yours. A wrong stack gets you a penalty card.</li>
             <li><b>Knock</b> instead of drawing when you think you're lowest. Everyone else gets one more turn.</li>
             <li>Red King −1 · Joker 0 · Ace 1 · 2–10 face value · Jack 11 · Queen 12 · Black King 13.</li>
           </ul></details>
@@ -988,11 +1010,13 @@ if (typeof module !== 'undefined') module.exports = Engine;
     const blocked = s.powers.length || s.gives.length;
     const now = Date.now();
     if (peekShow && now > peekShow.until) peekShow = null;
-    const memorizing = now < memorizeUntil && s.status === 'playing';
+    const peeking = s.status === 'playing' && s.phase === 'peek';
+    const iAmReady = !!(s.ready && s.ready[myId]);
+    const memorizing = peeking && meIn && !iAmReady;
     const bottomRow = i => i >= s.handSize - cols && i < s.handSize;
 
     function cardAction(pid, slot) {
-      if (s.status !== 'playing' || !meIn) return null;
+      if (s.status !== 'playing' || !meIn || peeking) return null;
       if (mode === 'stack') return 'stack';
       if (myGive) return pid === myId ? 'give' : null;
       if (myPower && myPower.type === 'Q') return 'q';
@@ -1005,11 +1029,11 @@ if (typeof module !== 'undefined') module.exports = Engine;
         if (c === null) return cardHTML(null);
         const a = cardAction(p.id, i);
         const isPeek = peekShow && peekShow.pid === p.id && peekShow.slot === i;
-        const isMem = memorizing && p.id === myId && bottomRow(i) && memCards[i];
+        const isMem = memorizing && p.id === myId && bottomRow(i) && c && c.r;
         const up = reveal || isPeek || !!isMem;
         const cls = [a ? 'clickable target' : '', isPeek ? 'peek' : '', jPick && jPick.pid === p.id && jPick.slot === i ? 'selected' : ''].join(' ');
         const attrs = a ? `data-act="${a}" data-pid="${esc(p.id)}" data-slot="${i}"` : 'tabindex="-1"';
-        return cardHTML(isPeek ? peekShow.card : isMem ? memCards[i] : c, { up, cls, attrs });
+        return cardHTML(isPeek ? peekShow.card : c, { up, cls: cls + (isMem ? ' peek' : ''), attrs });
       }).join('');
     }
     function badges(p) {
@@ -1029,7 +1053,11 @@ if (typeof module !== 'undefined') module.exports = Engine;
 
     let big = '', small = '';
     if (s.status === 'playing') {
-      if (memorizing) { big = 'Memorize your bottom row!'; small = `Hiding in ${Math.ceil((memorizeUntil - now) / 1000)}…`; }
+      if (memorizing) { big = 'Memorize your bottom row'; small = 'These are the only cards you get to see. Tap Ready when you have them memorized.'; }
+      else if (peeking) {
+        const waiting = s.players.filter(p => !p.left && !(s.ready && s.ready[p.id])).map(p => nameOf(p.id));
+        big = 'Waiting for everyone to be ready…'; small = waiting.length ? `Still looking: ${waiting.join(', ')}` : '';
+      }
       else if (mode === 'stack') { big = 'Tap a matching card to stack'; small = `Top of the pile: ${Engine.cardName(s.top)}. It can be yours or another player's.`; }
       else if (myGive) { big = `Pick one of your cards to give to ${nameOf(myGive.to)}`; }
       else if (myPower) {
@@ -1049,7 +1077,8 @@ if (typeof module !== 'undefined') module.exports = Engine;
     }
 
     let actions = '';
-    if (s.status === 'playing' && meIn && !memorizing) {
+    if (memorizing) actions += `<button class="btn primary" data-cmd="ready">I'm ready</button>`;
+    if (s.status === 'playing' && meIn && !peeking) {
       if (mode === 'stack') actions += `<button class="btn ghost" data-cmd="cancel">Cancel</button>`;
       else {
         if (myTurn && s.phase === 'draw' && !blocked) {
@@ -1060,7 +1089,7 @@ if (typeof module !== 'undefined') module.exports = Engine;
         if (myPower && myPower.type === '10') actions += s.players.filter(p => !p.left).map(p => `<button class="btn" data-ten="${esc(p.id)}">${esc(nameOf(p.id))}</button>`).join('');
         if (myPower) actions += `<button class="btn ghost" data-cmd="skip">Don't use</button>`;
         if (jPick) actions += `<button class="btn ghost" data-cmd="jclear">Clear pick</button>`;
-        if (s.top && !myGive && !myPower) actions += `<button class="btn" data-cmd="stack">Stack</button>`;
+        if (s.top && !myGive && !myPower) actions += `<button class="btn" data-cmd="stack">Stack a match</button>`;
       }
     }
 
@@ -1100,7 +1129,7 @@ if (typeof module !== 'undefined') module.exports = Engine;
       ${s.status === 'playing' ? `
       <div class="center">
         <div class="pile"><div class="lbl">Deck</div>${cardHTML({}, { up: false, cls: canDraw ? 'clickable target' : '', attrs: canDraw ? 'data-cmd="draw"' : 'tabindex="-1"' })}</div>
-        <div class="pile"><div class="lbl">Discard</div>${s.top ? cardHTML(s.top, { up: true, attrs: !myGive && !myPower && meIn ? 'data-cmd="stack"' : 'tabindex="-1"', cls: mode === 'stack' ? 'selected' : '' }) : cardHTML(null)}</div>
+        <div class="pile"><div class="lbl">Discard</div>${s.top ? cardHTML(s.top, { up: true, attrs: !myGive && !myPower && meIn && !peeking ? 'data-cmd="stack"' : 'tabindex="-1"', cls: mode === 'stack' ? 'selected' : '' }) : cardHTML(null)}</div>
         ${drawnHTML}
       </div>
       <div class="status"><div class="big">${esc(big)}</div><div class="small">${esc(small)}</div></div>
@@ -1150,6 +1179,7 @@ if (typeof module !== 'undefined') module.exports = Engine;
   function cmd(c) {
     switch (c) {
       case 'draw': return act('draw');
+      case 'ready': return act('ready');
       case 'knock': return act('knock');
       case 'discard': return act('discard');
       case 'skip': jPick = null; return act('power_skip');
